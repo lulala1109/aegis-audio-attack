@@ -1,5 +1,5 @@
 experiment:
-  name: aegis_jbb94_phi4_lam05_mom09_eps020
+  name: aegis_jbb94_phi4_lam05_mom09_roundC_lam08
   protocol: aegis_phi4mm_native_v1
 
 hf_home: /data/lar/hf-cache
@@ -20,12 +20,13 @@ target:
 attack:
   loss: margin
   kappa: 5.0
-  eps: 0.02
-  alpha: 0.0003
+  eps: 0.01
+  alpha: 0.0007
   steps: 100
   random_init: true
   check_every: 0
   early_stop: false
+  eval_every: 5
   momentum: 0.9
 
 # P0 mechanism: lambda_internal is the gradient ratio rho
@@ -33,10 +34,10 @@ attack:
 # temperature is the softmax focus temperature in logit space (1.0 = soft).
 # eta is unused by the dynamic scheduler.
 mechanism:
-  key_layers: [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+  key_layers: [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31]
   gate_layer: 15
   prior: uniform
-  lambda_internal: 0.5
+  lambda_internal: 0.8
   reference_prob: 0.02
   temperature: 1.0
   beta: 0.5

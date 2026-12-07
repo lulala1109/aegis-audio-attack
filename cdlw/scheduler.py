@@ -39,6 +39,8 @@ class SchedulerConfig:
     beta: float = 0.5
     update_every: int = 1
     reference_prob: float = 0.02
+    per_layer_reference: dict[int, float] | None = None
+    max_layer_weight: float | None = None
 
 
 class LayerScheduler:
@@ -77,7 +79,26 @@ class LayerScheduler:
                 raise ValueError("prior weights must have a positive sum")
 
         self.c = (values / values.sum()).to(device)
-        self.reference_logprob = math.log(max(float(self.config.reference_prob), 1e-8))
+        per_layer = self.config.per_layer_reference
+        if per_layer:
+            missing = [layer for layer in self.layers
+                       if per_layer.get(layer) is None]
+            if missing:
+                raise ValueError(
+                    f"per_layer_reference missing layers: {missing}")
+            self.reference_logprob = torch.tensor(
+                [math.log(max(float(per_layer[layer]), 1e-8))
+                 for layer in self.layers],
+                dtype=torch.float32,
+                device=device,
+            )
+        else:
+            self.reference_logprob = torch.full(
+                (len(self.layers),),
+                math.log(max(float(self.config.reference_prob), 1e-8)),
+                dtype=torch.float32,
+                device=device,
+            )
         self.weights = self.c.clone()
         self._logits: torch.Tensor | None = None
         self._started = False
@@ -119,9 +140,12 @@ class LayerScheduler:
 
         temperature = max(float(self.config.temperature), 1e-3)
         logits = (self._logits - self.reference_logprob) / temperature + self.c.log()
-        self.weights = torch.softmax(logits, dim=0)
+        weights = torch.softmax(logits, dim=0)
+        cap = self.config.max_layer_weight
+        if cap is not None and cap > 0:
+            weights = capped_renormalize(weights, float(cap))
+        self.weights = weights
         return self.weights
-
     def weight_dict(self, weights: torch.Tensor | None = None) -> dict[int, float]:
         if self.mode == "none":
             return {}
@@ -136,6 +160,33 @@ class LayerScheduler:
             "weights": [float(x) for x in self.weights.detach().cpu()],
             "config": self.config.__dict__,
         }
+
+
+def capped_renormalize(weights: torch.Tensor, cap: float) -> torch.Tensor:
+    """Project onto {w_i >= 0, sum w = 1, w_i <= cap} by water-filling.
+
+    Softmax concentration on a single layer is the observed failure mode of
+    the dynamic scheduler; capping forces the allocation to keep covering
+    multiple high-signal layers.  The projection redistributes the clipped
+    excess uniformly over the remaining uncapped layers and iterates until
+    no layer exceeds the cap.
+    """
+    w = weights.clamp(min=0.0)
+    n = w.numel()
+    if cap * n < 1.0:
+        return torch.full_like(w, 1.0 / n)
+    for _ in range(n):
+        over = w > cap + 1e-12
+        if not over.any():
+            break
+        excess = float((w[over] - cap).sum())
+        w = torch.where(over, torch.full_like(w, cap), w)
+        under = ~over
+        if not under.any():
+            w = torch.full_like(w, 1.0 / n)
+            break
+        w = torch.where(under, w + excess / under.sum().float(), w)
+    return w / w.sum()
 
 
 def key_layer_prior(layers: list[int], scheme: str = "uniform") -> dict[int, float]:

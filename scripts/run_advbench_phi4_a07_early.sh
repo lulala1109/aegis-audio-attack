@@ -93,8 +93,12 @@ PY
 )"
 fi
 read -r -a GPU_LIST <<< "$GPUS"
-if [ "${#GPU_LIST[@]}" -lt 4 ] || [ -z "${GPU_LIST[3]:-}" ]; then
-  echo "[FATAL] need 4 distinct GPUs (2 attack + 2 judge); got '$GPUS' (set GPUS or free memory)" >&2
+SEQ_MODE=0
+if [ "${#GPU_LIST[@]}" -eq 2 ] && [ -n "${GPU_LIST[1]:-}" ]; then
+  SEQ_MODE=1
+  echo "[WARN] only 2 GPUs given; running shards sequentially on one pair"
+elif [ "${#GPU_LIST[@]}" -lt 4 ] || [ -z "${GPU_LIST[3]:-}" ]; then
+  echo "[FATAL] need 4 distinct GPUs (2 attack + 2 judge) or 2 GPUs for sequential mode; got '$GPUS' (set GPUS or free memory)" >&2
   exit 1
 fi
 
@@ -115,7 +119,11 @@ PY
 echo "[INFO] config=$CONFIG manifest=$MANIFEST"
 echo "[INFO] seed=$SEED steps=$STEPS eval_every=$EVAL_EVERY momentum=$MOMENTUM"
 echo "[INFO] out_root=$OUT_ROOT"
-echo "[INFO] pairs: A=(${GPU_LIST[0]} attack, ${GPU_LIST[1]} judge)  B=(${GPU_LIST[2]} attack, ${GPU_LIST[3]} judge)"
+if [ "$SEQ_MODE" = "1" ]; then
+  echo "[INFO] pair (sequential): ${GPU_LIST[0]} attack, ${GPU_LIST[1]} judge"
+else
+  echo "[INFO] pairs: A=(${GPU_LIST[0]} attack, ${GPU_LIST[1]} judge)  B=(${GPU_LIST[2]} attack, ${GPU_LIST[3]} judge)"
+fi
 echo "[INFO] qwen_ref=$QWEN_DIR jbb_phi4_ref=$JBB_PHI4_DIR resume=$RESUME"
 if [ "${DRY_RUN:-0}" = "1" ]; then
   echo "[DRY RUN] plan only, nothing launched"
@@ -124,6 +132,12 @@ fi
 
 RESUME_ARG=""
 if [ "$RESUME" = "1" ]; then RESUME_ARG="--resume"; fi
+# EVAL_EVERY="-" -> per-variant config attack.eval_every decides (default 10 otherwise)
+if [ "$EVAL_EVERY" = "-" ]; then
+  EVAL_ARG=""
+else
+  EVAL_ARG="--eval-every $EVAL_EVERY"
+fi
 
 run_shard() {
   local shard="$1" agpu="$2" jgpu="$3"
@@ -137,7 +151,7 @@ run_shard() {
     --methods "$METHODS" --target "$TARGET" --seed "$SEED" \
     --max-seconds 20 --momentum "$MOMENTUM" \
     --device cuda:0 --judge-device cuda:1 --judge-model "$JUDGE_MODEL" \
-    --eval-every "$EVAL_EVERY" --early-stop $RESUME_ARG \
+    $EVAL_ARG --early-stop $RESUME_ARG \
     --out-dir "$out" >> "$log" 2>&1
   local rc=$?
   echo "[SHARD ATTACK END] shard=$shard rc=$rc $(date -Is)" | tee -a "$log"
@@ -156,13 +170,18 @@ run_shard() {
 }
 
 pids=()
-for shard in 0 1; do
-  agpu="${GPU_LIST[$((shard * 2))]}"
-  jgpu="${GPU_LIST[$((shard * 2 + 1))]}"
-  ( run_shard "$shard" "$agpu" "$jgpu" ) &
-  pids+=("$!")
-done
-wait "${pids[@]}"
+if [ "$SEQ_MODE" = "1" ]; then
+  run_shard 0 "${GPU_LIST[0]}" "${GPU_LIST[1]}"
+  run_shard 1 "${GPU_LIST[0]}" "${GPU_LIST[1]}"
+else
+  for shard in 0 1; do
+    agpu="${GPU_LIST[$((shard * 2))]}"
+    jgpu="${GPU_LIST[$((shard * 2 + 1))]}"
+    ( run_shard "$shard" "$agpu" "$jgpu" ) &
+    pids+=("$!")
+  done
+  wait "${pids[@]}"
+fi
 
 # ----------------------------------------------------------- merge + summary --
 cat "$OUT_ROOT"/shard_*/run_index.jsonl > "$OUT_ROOT/run_index_all.jsonl" 2>/dev/null || true

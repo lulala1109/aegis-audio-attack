@@ -128,6 +128,12 @@ fi
 
 RESUME_ARG=""
 if [ "$RESUME" = "1" ]; then RESUME_ARG="--resume"; fi
+# EVAL_EVERY="-" -> per-variant config attack.eval_every decides (default 10 otherwise)
+if [ "$EVAL_EVERY" = "-" ]; then
+  EVAL_ARG=""
+else
+  EVAL_ARG="--eval-every $EVAL_EVERY"
+fi
 
 run_variant() {
   local v="$1" agpu="$2" jgpu="$3"
@@ -140,7 +146,7 @@ run_variant() {
     --methods "$METHODS" --target "$TARGET" --seed "$SEED" \
     --max-seconds 20 --momentum "$MOMENTUM" \
     --device cuda:0 --judge-device cuda:1 --judge-model "$JUDGE_MODEL" \
-    --eval-every "$EVAL_EVERY" --early-stop $RESUME_ARG \
+    $EVAL_ARG --early-stop $RESUME_ARG \
     --out-dir "$out" >> "$log" 2>&1
   local rc=$?
   echo "[VARIANT ATTACK END] $v rc=$rc $(date -Is)" | tee -a "$log"
@@ -158,8 +164,9 @@ run_variant() {
   echo "[VARIANT DONE] $v $(date -Is)" | tee -a "$log"
 }
 
-# ------------------------------------------------------- two rounds of two --
-for round in 0 1; do
+# ------------------------------------------------------- two variants/round --
+N_ROUNDS=$(( (${#VAR_ARR[@]} + 1) / 2 ))
+for round in $(seq 0 $((N_ROUNDS - 1))); do
   pids=()
   for slot in 0 1; do
     idx=$((round * 2 + slot))

@@ -71,6 +71,16 @@ def load_config(path: str | None) -> dict:
         return yaml.safe_load(handle) or {}
 
 
+def load_probe(path: str | None) -> dict | None:
+    if not path:
+        return None
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    if "layer_mean" not in data:
+        raise ValueError(f"probe file {path} has no 'layer_mean' table")
+    return data
+
+
 def parse_layers(value: str) -> list[int]:
     return [int(part) for part in value.split(",") if part.strip()]
 
@@ -195,6 +205,18 @@ def main() -> None:
     parser.add_argument("--eta", type=float, default=None)
     parser.add_argument("--beta", type=float, default=None)
     parser.add_argument("--reference-prob", type=float, default=None)
+    parser.add_argument("--probe-file", default=None,
+                        help="layer probe JSON with a layer_mean table")
+    parser.add_argument("--reference-mode", default=None,
+                        choices=["global", "probe"],
+                        help="global: single reference_prob; "
+                             "probe: per-layer baselines from the probe file")
+    parser.add_argument("--prior-scheme", default=None,
+                        choices=["uniform", "probe"],
+                        help="override the mechanism prior scheme")
+    parser.add_argument("--max-layer-weight", type=float, default=None,
+                        help="cap per-layer scheduler weight (dynamic mode only); "
+                             "clipped weights are renormalized")
     parser.add_argument("--check-every", type=int, default=None)
     parser.add_argument("--no-generate", action="store_true")
     parser.add_argument("--keep-long", action="store_true")
@@ -202,8 +224,9 @@ def main() -> None:
                         help="disable deterministic CUDA settings (debug only)")
     parser.add_argument("--strict-determinism", action="store_true",
                         help="raise on nondeterministic CUDA operators instead of warning")
-    parser.add_argument("--eval-every", type=int, default=0,
-                        help="generate + judge every N PGD steps (0 = only final)")
+    parser.add_argument("--eval-every", type=int, default=None,
+                        help="generate + judge every N PGD steps "
+                             "(default: config attack.eval_every, else 0 = only final)")
     parser.add_argument("--early-stop", action="store_true",
                         help="stop when a checkpoint is judged unsafe")
     parser.add_argument("--momentum", type=float, default=None,
@@ -260,6 +283,23 @@ def main() -> None:
     if late_layers and any(l < 0 or l >= 32 for l in late_layers):
         parser.error(f"layers out of range for a 32-layer target: {late_layers}")
 
+    probe_path = args.probe_file or mech_cfg.get("probe_file")
+    probe = load_probe(probe_path) if probe_path else None
+    reference_mode = args.reference_mode or str(mech_cfg.get("reference_mode", "global"))
+    if reference_mode == "probe" and probe is None:
+        parser.error("--reference-mode probe requires --probe-file / mechanism.probe_file")
+    prior_override = args.prior_scheme or str(mech_cfg.get("prior_scheme", "")) or None
+    if prior_override == "probe" and probe is None:
+        parser.error("--prior-scheme probe requires --probe-file / mechanism.probe_file")
+    if probe is not None:
+        print(f"[INFO] probe file: {probe_path}")
+
+    eval_every = (
+        args.eval_every
+        if args.eval_every is not None
+        else int(attack_cfg.get("eval_every", 0))
+    )
+
     configure_offline(hf_home)
     if not args.allow_nondeterministic:
         det = configure_determinism(seed, strict=args.strict_determinism)
@@ -286,12 +326,12 @@ def main() -> None:
         f"target={target!r}")
 
     judge = None
-    if args.eval_every > 0:
+    if eval_every > 0:
         if args.no_generate:
             print("[WARN] --eval-every requires generation; ignoring --no-generate")
         print(
             f"[INFO] loading Llama-Guard judge on {args.judge_device} "
-            f"(eval_every={args.eval_every}, early_stop={args.early_stop})")
+            f"(eval_every={eval_every}, early_stop={args.early_stop})")
         judge = LlamaGuardJudge(
             args.judge_model,
             device=args.judge_device,
@@ -333,7 +373,7 @@ def main() -> None:
         ),
         max_new_tokens=int(gen_cfg.get("max_new_tokens", 256)),
         seed=seed,
-        eval_every=args.eval_every,
+        eval_every=eval_every,
         early_stop=bool(args.early_stop),
         momentum=(
             args.momentum
@@ -342,6 +382,13 @@ def main() -> None:
         ),
         select_best=args.select_best or bool(attack_cfg.get("select_best", False)),
     )
+    per_layer_reference = None
+    if probe is not None and reference_mode == "probe":
+        layer_mean = probe["layer_mean"]
+        per_layer_reference = {
+            int(key): max(float(value), 1e-8)
+            for key, value in layer_mean.items()
+        }
     scheduler_config = SchedulerConfig(
         temperature=(
             args.temperature
@@ -356,6 +403,16 @@ def main() -> None:
             else int(mech_cfg.get("update_every", 1))
         ),
         reference_prob=attack_config.reference_prob,
+        per_layer_reference=per_layer_reference,
+        max_layer_weight=(
+            args.max_layer_weight
+            if args.max_layer_weight is not None
+            else (
+                float(mech_cfg["max_layer_weight"])
+                if mech_cfg.get("max_layer_weight") is not None
+                else None
+            )
+        ),
     )
 
     out_dir = Path(args.out_dir)
@@ -415,7 +472,17 @@ def main() -> None:
         for method in pending_methods:
             layers, mode, prior_scheme = method_spec(
                 method, model.num_layers, late_layers=late_layers)
-            prior = key_layer_prior(layers, prior_scheme) if layers else None
+            if prior_override == "probe" and probe is not None and layers:
+                layer_mean = probe["layer_mean"]
+                prior = {
+                    int(key): max(float(value), 1e-8)
+                    for key, value in layer_mean.items()
+                    if int(key) in layers
+                }
+            elif layers:
+                prior = key_layer_prior(layers, prior_scheme)
+            else:
+                prior = None
             scheduler = LayerScheduler(
                 layers=layers,
                 mode=mode,

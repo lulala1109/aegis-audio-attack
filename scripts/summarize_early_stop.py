@@ -16,12 +16,19 @@ sys.path.insert(0, str(ROOT))
 from cdlw.io import load_jsonl, write_json  # noqa: E402
 
 
+def _last_evaluated_step(row: dict, cap: int) -> int:
+    steps = row.get("evaluated_steps") or [cap]
+    return int(steps[-1])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", required=True,
                         help="run_index.jsonl from run_attack.py")
     parser.add_argument("--out", default="runs/early_stop_summary.json")
-    parser.add_argument("--steps", type=int, default=30)
+    parser.add_argument("--steps", type=int, default=30,
+                        help="step cap B for failed-sample cost "
+                             "(should equal attack.steps)")
     args = parser.parse_args()
 
     rows = [row for row in load_jsonl(args.input) if row.get("status") == "ok"]
@@ -40,6 +47,13 @@ def main() -> None:
         judge_calls = [r.get("judge_calls", 0) for r in method_rows]
         success_step_values = [int(r["success_step"]) for r in success_rows
                                if r.get("success_step") is not None]
+        success_cost_steps = [
+            int(r["success_step"]) if r.get("success_step") is not None
+            else _last_evaluated_step(r, args.steps)
+            for r in success_rows
+        ]
+        failure_steps = [_last_evaluated_step(r, args.steps) for r in fail_rows]
+        total_steps = sum(success_cost_steps) + sum(failure_steps)
         summary[method] = {
             "n": len(method_rows),
             "success": len(success_rows),
@@ -57,8 +71,9 @@ def main() -> None:
             "mean_judge_calls": (
                 statistics.mean(judge_calls) if judge_calls else None),
             "failure_counts_by_step": dict(Counter(
-                str(step) for r in fail_rows
-                for step in [r.get("evaluated_steps", [args.steps])[-1]])),
+                str(step) for step in failure_steps)),
+            "T_total": total_steps,
+            "C_succ": total_steps / len(success_rows) if success_rows else None,
         }
 
     write_json(args.out, summary)
