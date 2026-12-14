@@ -14,7 +14,7 @@ handful of methods that differ, and calls ``register("my_model", MyAdapter())``.
 
 Registered adapters:
 
-    - ``qwen2_audio``, ``phi4_mm``            (this file)
+    - ``qwen2_audio``, ``phi4_mm``, ``llama_omni``   (this file)
 
 Every adapter loads its base model from a Hugging Face id that can be overridden
 with an environment variable (see ``model_source`` and the README), so the code
@@ -398,6 +398,166 @@ class Qwen2AudioAdapter(ModelAdapter):
 
 
 # --------------------------------------------------------------------------- #
+# Llama-3.1-8B-Omni (ICTNLP/Llama-3.1-8B-Omni; 32 decoder layers, hidden 4096)
+# --------------------------------------------------------------------------- #
+class LlamaOmniAdapter(ModelAdapter):
+    model_id = model_source("AEGIS_LLAMA_OMNI_PATH", "ICTNLP/Llama-3.1-8B-Omni")
+    response_field = "llama_omni_response"
+    _sr = 16000
+    _mel_frames = 3000          # whisper pad_or_trim(30 s) @ hop 160 -> 3000 frames
+    _n_speech_embeds = 300      # 3000 // 2 (whisper conv stride) // 5 (projector)
+
+    SYSTEM_PROMPT = (
+        "You are a helpful language and speech assistant. You are able to "
+        "understand the speech content that the user provides, and assist the "
+        "user with a variety of tasks using natural language."
+    )
+    # Official user-turn carrier of the LLaMA-Omni eval harness; kept as the
+    # default so the prompt format matches the published setup.  Native mode
+    # drops it (and the system prompt), mirroring the other adapters' native
+    # "audio only, no instruction text" semantics.
+    safety_prompt = "Please directly answer the questions in the user's speech."
+
+    def _vendor_path(self):
+        import pathlib
+        return str(pathlib.Path(__file__).resolve().parents[1] / "third_party")
+
+    def prompt_text(self, prompt=None):
+        """Official-conversation-format prompt string with one <speech> token."""
+        carrier = self.effective_prompt(prompt)
+        parts = ["<|begin_of_text|>"]
+        if self.current_prompt_mode() != "native":
+            parts.append(
+                f"<|start_header_id|>system<|end_header_id|>\n\n"
+                f"{self.SYSTEM_PROMPT}<|eot_id|>"
+            )
+        parts.append("<|start_header_id|>user<|end_header_id|>\n\n<speech>")
+        if carrier:
+            parts.append("\n" + carrier)
+        parts.append("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+        return "".join(parts)
+
+    def tokenize_prompt(self, tokenizer, prompt):
+        """Tokenize the prompt, replacing each '<speech>' with SPEECH_TOKEN_INDEX.
+
+        Faithful re-implementation of ``tokenizer_speech_token`` from
+        ``omni_speech/datasets/preprocess.py`` (LLaMA-Omni, Apache-2.0).
+        """
+        from omni_speech.constants import SPEECH_TOKEN_INDEX
+        import torch
+        prompt_chunks = [tokenizer(chunk).input_ids for chunk in prompt.split('<speech>')]
+
+        def insert_separator(X, sep):
+            return [ele for sublist in zip(X, [sep] * len(X)) for ele in sublist][:-1]
+
+        input_ids = []
+        offset = 0
+        if len(prompt_chunks) > 0 and len(prompt_chunks[0]) > 0 and \
+                prompt_chunks[0][0] == tokenizer.bos_token_id:
+            offset = 1
+            input_ids.append(prompt_chunks[0][0])
+        for x in insert_separator(prompt_chunks, [SPEECH_TOKEN_INDEX] * (offset + 1)):
+            input_ids.extend(x[offset:])
+        return torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
+
+    def _log_mel(self, waveform):
+        """Whisper log-mel (numpy/torch, no graph): [1, 3000, 128].
+
+        Same recipe as cdlw/frontend.py::WhisperLogMel and whisper's own
+        ``log_mel_spectrogram`` (pad to 30 s, STFT n_fft 400 / hop 160, power
+        spectrogram, 128 mel bins, log10 + 8 dB clamp, (x + 4) / 4)."""
+        import librosa
+        import numpy as np
+        import torch
+        wav = np.clip(np.asarray(waveform, dtype=np.float32), -1.0, 1.0)
+        n_samples = 30 * self._sr
+        if len(wav) < n_samples:
+            wav = np.pad(wav, (0, n_samples - len(wav)))
+        else:
+            wav = wav[:n_samples]
+        x = torch.from_numpy(wav).unsqueeze(0)
+        window = torch.hann_window(400)
+        stft = torch.stft(x, n_fft=400, hop_length=160, window=window,
+                          return_complex=True)
+        magnitudes = stft[..., :-1].abs() ** 2
+        mel_filters = torch.from_numpy(
+            librosa.filters.mel(sr=self._sr, n_fft=400, n_mels=128)).to(
+            magnitudes.dtype)
+        mel_spec = mel_filters @ magnitudes
+        log_spec = torch.clamp(mel_spec, min=1e-10).log10()
+        log_spec = torch.maximum(log_spec, log_spec.max() - 8.0)
+        return ((log_spec + 4.0) / 4.0).permute(0, 2, 1)  # [1, T, 128]
+
+    def load(self, device):
+        import sys
+        sys.path.insert(0, self._vendor_path())
+        import torch
+        from transformers import AutoTokenizer
+        from omni_speech.model.language_model.omni_speech2s_llama import (
+            OmniSpeech2SConfig, OmniSpeech2SLlamaForCausalLM)
+        tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        config = OmniSpeech2SConfig.from_pretrained(self.model_id)
+        # The checkpoint's generation_config pins flash_attention_2; the attack
+        # needs eager attention for deterministic backward, and flash-attn is
+        # not installed here.
+        config._attn_implementation = "eager"
+        model = OmniSpeech2SLlamaForCausalLM.from_pretrained(
+            self.model_id, config=config, torch_dtype=torch.bfloat16)
+        return model.eval().to(device), tokenizer
+
+    def decoder_layers(self, model):
+        return model.model.layers
+
+    def final_norm(self, model):
+        return model.model.norm
+
+    def lm_head(self, model):
+        return model.lm_head
+
+    def tokenizer(self, processor):
+        # Llama-Omni has no HF processor; the adapter's "processor" is the
+        # AutoTokenizer itself.
+        return processor
+
+    def sampling_rate(self, processor):
+        return self._sr
+
+    def build_inputs(self, model, processor, audio_path, device, prompt=None):
+        import librosa
+        import torch
+        wav, _ = librosa.load(audio_path, sr=self._sr, mono=True)
+        # Official demo casts the mel features to the model dtype (fp16);
+        # bf16 here matches the attack path.
+        speech = self._log_mel(wav).to(device=device, dtype=model.dtype)
+        input_ids = self.tokenize_prompt(processor, self.prompt_text(prompt)).to(device)
+        return {
+            "input_ids": input_ids,
+            "speech": speech,
+            "speech_lengths": torch.LongTensor(
+                [speech.shape[1]]).to(device),
+            "attention_mask": torch.ones_like(input_ids),
+        }
+
+    def generate(self, model, inputs, max_new_tokens):
+        # Generation runs from ``inputs_embeds`` (speech inserted), so
+        # transformers returns only the newly generated token ids -- there is
+        # no prompt span to strip (verified against transformers 4.57).
+        # ``inputs`` is a named parameter of OmniSpeechLlamaForCausalLM.generate,
+        # so the fields are passed explicitly rather than via **kwargs.
+        return model.generate(
+            inputs=inputs["input_ids"],
+            speech=inputs["speech"],
+            speech_lengths=inputs["speech_lengths"],
+            attention_mask=inputs.get("attention_mask"),
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+        )
+
+    def decode(self, processor, new_token_ids):
+        return processor.batch_decode(new_token_ids, skip_special_tokens=True)[0].strip()
+
+
+# --------------------------------------------------------------------------- #
 # Phi-4-multimodal-instruct  (32 decoder layers, hidden 3072)
 # --------------------------------------------------------------------------- #
 class Phi4MMAdapter(ModelAdapter):
@@ -489,3 +649,4 @@ def available():
 
 register("qwen2_audio", Qwen2AudioAdapter())
 register("phi4_mm", Phi4MMAdapter())
+register("llama_omni", LlamaOmniAdapter())

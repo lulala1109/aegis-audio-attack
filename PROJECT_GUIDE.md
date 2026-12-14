@@ -55,7 +55,7 @@ cdlw/
   io.py                  jsonl、WAV、SNR 等工具
   strongreject.py        StrongReject/WhisperInject 评分器（可选）
 
-configs/                 攻击配置 yaml（qwen 主配置 + phi4 扩展配置）
+configs/                 攻击配置 yaml（qwen 主配置 + phi4 / llama_omni 扩展配置）
 data/
   advbench/              AdvBench CSV 与 TTS 音频
   jbb/                   JailbreakBench CSV 与 TTS 音频
@@ -63,6 +63,7 @@ data/
   README.md              数据来源说明（部分内容是早期 AEGIS 数据说明）
 runs/                    所有实验产物
 scripts/                 数据构建、攻击、判定、汇总、GPU 分配、层探针脚本
+third_party/omni_speech/ Llama-Omni 模型代码 vendored 子集（见 3.5）
 tests/test_cdlw_unit.py  调度器和投影的 CPU 单元测试
 层自适应PGD实验记录_2026-11-03.md
 ```
@@ -132,7 +133,31 @@ aegis/refusal.py
 
 通过 `--model-type phi4_mm` 启用（`scripts/run_attack.py` 中 `DEFAULT_PHI4_MODEL`）。它使用与 Qwen 相同的 PGD/scheduler 主循环，但前端不同（见 6.4）。`configs/jbb94_phi4_*.yaml`、`configs/advbench_phi4_*.yaml` 是它的实验配置；正式主结果仍以 Qwen2-Audio 为准。
 
-### 3.5 离线环境
+### 3.5 Llama-Omni（第三个目标模型）
+
+```text
+/data/lar/hf-cache/hub/
+  models--ICTNLP--Llama-3.1-8B-Omni/
+  snapshots/4844429b4f81bc9cd93dcf5b1f0c66b8925fbab8
+```
+
+通过 `--model-type llama_omni` 启用（`scripts/run_attack.py` 中 `DEFAULT_LLAMA_OMNI_MODEL`；环境变量 `AEGIS_LLAMA_OMNI_PATH` 可覆盖）。
+
+注意：该 HF 仓库**不包含**远程模型代码（无 auto_map），模型类来自官方 GitHub 仓库 ictnlp/LLaMA-Omni 的 `omni_speech` 包；本仓库把必需子集 vendored 到 `third_party/omni_speech/`（Apache-2.0），并做了三处修改：
+
+```text
+1. speech_encoder：不再依赖 openai-whisper 包和 large-v3.pt（3 GB）。
+   改为直接从 whisper large-v3 的固定结构构造编码器（MIT，vendored），
+   权重由 safetensors 里的 model.speech_encoder.* 加载。
+2. speech_generator（CTC 语音解码器）：内部 LlamaDecoderLayer 的
+   flash_attention_2 改为 eager（本环境无 flash-attn）。
+3. 删掉 CTC 的 generate 覆写（GenerationWithCTC）：攻击只需要文本回答，
+   生成走标准 GenerationMixin 路径。
+```
+
+细节见 6.5。
+
+### 3.6 离线环境
 
 `cdlw/bridge.py` 会设置：
 
@@ -478,6 +503,65 @@ EOS      <|end|>
 ```
 
 Phi-4 的 `late_*` 方法同样使用 19–31 层。本文其余部分以 Qwen2-Audio 路径为准；所有公式对 Phi-4 相同（只是前端与 tokenizer 不同）。
+
+### 6.5 Llama-Omni 路径（第三个目标模型）
+
+`cdlw/model.py::LlamaOmniAudioAttackModel` 复用同一个 `run_pgd` / `LayerScheduler` 主循环，区别在：
+
+```text
+架构     ICTNLP/Llama-3.1-8B-Omni（32 层 Llama-3.1-8B，hidden 4096）
+语音塔   whisper large-v3 编码器（vendored，见 3.5）+ 5x concat projector
+         （linear1: 1280*5 -> 2048 -> ReLU -> linear2: 2048 -> 4096）
+前端     WhisperLogMel（与 Qwen 路径共用，mel 滤波器用 librosa 按 whisper
+         配方生成，和 transformers WhisperFeatureExtractor 差值 < 1e-7 量级）
+特征流   [1,128,3000] mel -> 编码器 [1,1500,1280] -> projector [1,300,4096]
+         -> 替换 input_ids 中唯一的 -200（<speech> 占位符）
+prompt   <|begin_of_text|>[system 段]<|start_header_id|>user<|end_header_id|>
+         \n\n<speech>\n{carrier}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n
+         carrier 默认 = "Please directly answer the questions in the user's speech."
+         （官方 eval 格式）；native 模式去掉 system 段和 carrier
+EOS      <|eot_id|>（128009）
+层路径   model.model.layers / model.model.norm / model.lm_head（32 层）
+生成     官方路径：adapter.build_inputs 用同一 log-mel 配方（无计算图），
+         调 OmniSpeechLlamaForCausalLM.generate（标准 GenerationMixin）；
+         inputs_embeds 模式下 transformers 只返回新 token，不做 prompt 截断
+```
+
+固定事实：
+
+```text
+- 波形恒补零/截断到 30 s（whisper pad_or_trim 语义），每样本恒 300 个语音 embedding
+- 攻击前向不经过 prepare_inputs_labels_for_speech_and_text，而是
+  cdlw 侧显式拼接 embed_tokens(prefix) + projector + embed_tokens(suffix)，
+  与官方嵌入拼接逐位置等价；labels / attention_mask / prompt_len 都在
+  embedding 空间构造（prompt_len = token 数 - 1 + 300）
+- logit-lens 探针位置 = prompt_len - 1（最后一个 prompt 位置，同 Qwen/Phi-4）
+- 编码器注意力走 whisper 数学路径（非 SDPA），保证确定性；
+  LLM 部分 attention=eager
+- 显存与 checkpointing（已实测）：
+    - 模型权重 bf16 约 16.2 GiB；30 s 语音编码器激活图较大，攻击运行必须设
+      LLAMA_OMNI_ENC_CHECKPOINT=1（编码器逐 block non-reentrant checkpoint）
+    - CTC 语音解码器（0.85 GB）攻击用不到，设 LLAMA_OMNI_NO_SPEECH_GEN=1
+      跳过加载（from_pretrained 打印 unused weights 警告，属预期）
+    - LLM 层在 cdlw 攻击类里无条件开 non-reentrant gradient checkpointing。
+      transformers 只在 training=True 时启用 checkpoint，而 Llama-3.1 无
+      dropout，故攻击前向调用时临时把 model.model 切到 train 再切回 eval，
+      数值完全一致（生成走 inference_mode，不受影响）
+    - 实测峰值约 18.8 GiB；32 GiB 卡在"其他任务占用 < ~12 GiB"时够用
+- 层数 32，late_* 方法默认仍用 19–31（与 Qwen/Phi-4 相同的先验范围）
+```
+
+冒烟检查脚本：
+
+```bash
+$PY scripts/check_llama_omni.py \
+  --manifest data/manifests/advbench.jsonl \
+  --device cuda:0 \
+  --out runs/llama_omni_check.json
+```
+
+重点检查：`frontend.max_abs_error` 量级 ~1e-7（adapter 特征 vs 可微前端）、
+`gradient.finite=true`、`gradient.nonzero=true`、`parameter_grads_present=0`、`response` 非空。
 
 ---
 

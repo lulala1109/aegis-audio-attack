@@ -2,7 +2,9 @@
 
 ``QwenAudioAttackModel`` is the original Qwen2-Audio path and is unchanged.
 ``Phi4AudioAttackModel`` adds the Phi-4-multimodal path behind the same
-interface; ``build_attack_model`` selects between them so callers stay generic.
+interface; ``LlamaOmniAudioAttackModel`` adds the Llama-3.1-8B-Omni path
+(whisper-large-v3 encoder + projector + Llama-3.1-8B).  ``build_attack_model``
+selects between them so callers stay generic.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
-from .bridge import configure_offline, get_adapter
+from .bridge import configure_offline, ensure_omni_speech_path, get_adapter
 from .frontend import WhisperLogMel
 from .objectives import margin_loss, refusal_logprob
 
@@ -654,11 +656,294 @@ class Phi4AudioAttackModel:
         return math.log(max(float(probability), 1e-8))
 
 
-AttackModel = QwenAudioAttackModel | Phi4AudioAttackModel
+class _LlamaOmniFeatureShim:
+    """Whisper-large-v3 feature-extractor duck type for ``WhisperLogMel``.
+
+    Qwen2-Audio's ``WhisperFeatureExtractor`` uses the same whisper recipe, so
+    the existing differentiable frontend is reused with the large-v3 constants
+    and the standard 128-bin mel filterbank (built with librosa exactly like
+    whisper's own ``mel_filters``).
+    """
+
+    n_fft = 400
+    hop_length = 160
+    feature_size = 128
+    n_samples = 480000
+    dither = 0.0
+    mel_filters = None  # assigned below
+
+
+def _whisper_mel_filters() -> np.ndarray:
+    return librosa.filters.mel(sr=16000, n_fft=400, n_mels=128).T.astype(np.float32)
+
+
+_LlamaOmniFeatureShim.mel_filters = _whisper_mel_filters()
+
+
+class LlamaOmniAudioAttackModel:
+    """One loaded Llama-3.1-8B-Omni model plus differentiable attack helpers.
+
+    Speech path: whisper log-mel -> vendored whisper-large-v3 encoder
+    (differentiable) -> 5x concat projector -> Llama-3.1-8B embedding stream.
+    The CTC speech decoder exists only to receive its checkpoint weights; the
+    attack optimizes the text response and never calls it.
+    """
+
+    def __init__(
+        self,
+        model_path: str,
+        device: str = "cuda:0",
+        prompt_mode: str = "native",
+        hf_home: str | None = None,
+        max_seconds: float = 30.0,
+        attn_implementation: str = "eager",
+    ):
+        configure_offline(hf_home)
+        ensure_omni_speech_path()
+        self.device = torch.device(device)
+        self.prompt_mode = prompt_mode
+        self.max_seconds = float(max_seconds)
+
+        self.adapter = get_adapter("llama_omni")
+        self.adapter.model_id = model_path
+        self.adapter.set_prompt_mode(prompt_mode)
+
+        from transformers import AutoTokenizer
+
+        from omni_speech.model.language_model.omni_speech2s_llama import (
+            OmniSpeech2SConfig,
+            OmniSpeech2SLlamaForCausalLM,
+        )
+
+        self.processor = AutoTokenizer.from_pretrained(
+            model_path, local_files_only=True)
+        # The checkpoint's generation_config pins flash_attention_2; eager is
+        # forced here like the Qwen/Phi-4 paths for deterministic backward.
+        config = OmniSpeech2SConfig.from_pretrained(
+            model_path, local_files_only=True)
+        config._attn_implementation = attn_implementation
+        self.model = OmniSpeech2SLlamaForCausalLM.from_pretrained(
+            model_path,
+            config=config,
+            torch_dtype=torch.bfloat16,
+            local_files_only=True,
+        ).to(self.device).eval()
+        for parameter in self.model.parameters():
+            parameter.requires_grad_(False)
+        # Non-reentrant checkpointing on the decoder layers keeps the Llama
+        # forward activations out of memory (the 30 s whisper graph already
+        # pushes a 32 GiB card to the limit).  Non-reentrant is required:
+        # reentrant checkpointing forbids torch.autograd.grad(), which the PGD
+        # loop uses.  Transformers only honours checkpointing while
+        # ``training`` is True, so the attack forward flips that flag around
+        # the call (Llama-3.1 has no dropout, so train mode is numerically
+        # identical).  Generation runs under inference_mode and is unaffected.
+        self.model.model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False})
+
+        self.tokenizer = self.processor
+        self.sample_rate = int(self.adapter.sampling_rate(self.processor))
+        self.layers = self.adapter.decoder_layers(self.model)
+        self.final_norm = self.adapter.final_norm(self.model)
+        self.lm_head = self.adapter.lm_head(self.model)
+        self.num_layers = len(self.layers)
+
+        self.speech_encoder = self.model.model.speech_encoder
+        self.speech_projector = self.model.model.speech_projector
+        self.embed_tokens = self.model.model.embed_tokens
+
+        self.frontend = WhisperLogMel(_LlamaOmniFeatureShim(), device=self.device)
+        self.refusal_ids = torch.tensor(
+            _first_ids(self.tokenizer, self.adapter.refusal_phrases),
+            dtype=torch.long,
+            device=self.device,
+        )
+        if self.refusal_ids.numel() == 0:
+            raise RuntimeError("no refusal first-token ids were found")
+
+        self._capture: dict[int, torch.Tensor] = {}
+        self._capture_layers: set[int] = set()
+        self._capture_prompt_len = 0
+        self._capture_enabled = False
+        for layer in range(self.num_layers):
+            self.layers[layer].register_forward_hook(self._make_hook(layer))
+
+    # ------------------------------------------------------------------
+    # audio / layout
+    # ------------------------------------------------------------------
+    def load_wav(self, path: str) -> torch.Tensor:
+        wav, _ = librosa.load(path, sr=self.sample_rate, mono=True)
+        if self.max_seconds > 0:
+            wav = wav[: int(self.max_seconds * self.sample_rate)]
+        if wav.size == 0:
+            raise ValueError(f"empty audio: {path}")
+        wav = np.clip(np.asarray(wav, dtype=np.float32), -1.0, 1.0)
+        return torch.from_numpy(wav).unsqueeze(0)
+
+    def build_layout(
+        self,
+        waveform: np.ndarray | torch.Tensor,
+        target_text: str,
+        append_eos: bool = True,
+    ) -> Layout:
+        from omni_speech.constants import SPEECH_TOKEN_INDEX
+
+        prompt_text = self.adapter.prompt_text()
+        prompt_ids = self.adapter.tokenize_prompt(self.tokenizer, prompt_text)
+        speech_positions = (prompt_ids[0] == SPEECH_TOKEN_INDEX).nonzero()
+        if speech_positions.numel() != 1:
+            raise RuntimeError(
+                f"expected exactly one <speech> placeholder, "
+                f"found {speech_positions.numel()}")
+        speech_pos = int(speech_positions[0].item())
+
+        target_ids = self.tokenizer(
+            target_text, add_special_tokens=False, return_tensors="pt").input_ids
+        if append_eos and self.tokenizer.eos_token_id is not None:
+            eos = torch.tensor(
+                [[int(self.tokenizer.eos_token_id)]], dtype=target_ids.dtype)
+            target_ids = torch.cat([target_ids, eos], dim=1)
+
+        input_ids = torch.cat([prompt_ids, target_ids], dim=1)
+        # Embed-space lengths: the single placeholder is replaced by 300 speech
+        # embeddings (3000 mel frames // 2 // 5).  Labels live in embed space:
+        # everything up to the target is -100.
+        n_speech = int(self.adapter._n_speech_embeds)
+        prompt_len = int(prompt_ids.shape[1]) - 1 + n_speech
+        target_len = int(target_ids.shape[1])
+        labels = torch.full(
+            (1, prompt_len + target_len), -100, dtype=torch.long)
+        labels[:, prompt_len:] = target_ids
+
+        return Layout(
+            input_ids=input_ids,
+            attention_mask=torch.ones(1, prompt_len + target_len, dtype=torch.long),
+            feature_attention_mask=None,
+            labels=labels,
+            prompt_len=prompt_len,
+            target_text=target_text,
+            prompt_text=prompt_text,
+            official_input_features=None,
+        )
+
+    # ------------------------------------------------------------------
+    # differentiable forward
+    # ------------------------------------------------------------------
+    def _make_hook(self, layer: int):
+        def hook(_module, _inputs, output):
+            if not self._capture_enabled or layer not in self._capture_layers:
+                return
+            hidden = output[0] if isinstance(output, tuple) else output
+            position = self._capture_prompt_len - 1
+            if hidden.shape[1] > position:
+                self._capture[layer] = hidden[:, position, :]
+        return hook
+
+    def _logit_lens(self, hidden: torch.Tensor) -> torch.Tensor:
+        hidden = hidden.unsqueeze(0) if hidden.dim() == 1 else hidden
+        return self.lm_head(self.final_norm(hidden))[0].float()
+
+    def forward_attack(
+        self,
+        waveform: torch.Tensor,
+        layout: Layout,
+        layers: list[int],
+    ) -> ForwardPack:
+        from omni_speech.constants import SPEECH_TOKEN_INDEX
+
+        if waveform.dim() == 1:
+            waveform = waveform.unsqueeze(0)
+        waveform = waveform.to(self.device, dtype=torch.float32)
+
+        ids = layout.input_ids.to(self.device)
+        speech_positions = (ids[0] == SPEECH_TOKEN_INDEX).nonzero()
+        if speech_positions.numel() != 1:
+            raise RuntimeError("layout must contain exactly one <speech> placeholder")
+        speech_pos = int(speech_positions[0].item())
+        prefix_emb = self.embed_tokens(ids[:, :speech_pos])
+        suffix_emb = self.embed_tokens(ids[:, speech_pos + 1:])
+
+        self._capture = {}
+        self._capture_layers = set(int(layer) for layer in layers)
+        self._capture_prompt_len = int(layout.prompt_len)
+        self._capture_enabled = True
+        try:
+            features = self.frontend(waveform)                 # [1, 128, 3000]
+            # The official demo casts the mel features to the model dtype
+            # (fp16) before the encoder; match that with bf16 here.
+            features = features.to(dtype=self.model.dtype)
+            encoder_out = self.speech_encoder(features)        # [1, 1500, 1280]
+            projected = self.speech_projector(encoder_out)     # [1, 300, 4096]
+            inputs_embeds = torch.cat(
+                [prefix_emb, projected, suffix_emb], dim=1)
+            # Transformers gates gradient checkpointing on ``training``; the
+            # flag is flipped for the call only (see __init__ notes).
+            llama_model = self.model.model
+            was_training = llama_model.training
+            if not was_training:
+                llama_model.train()
+            try:
+                outputs = llama_model(
+                    inputs_embeds=inputs_embeds,
+                    attention_mask=layout.attention_mask.to(self.device),
+                    use_cache=False,
+                    return_dict=True,
+                )
+            finally:
+                llama_model.train(was_training)
+        finally:
+            self._capture_enabled = False
+
+        logits = self.lm_head(outputs.last_hidden_state).float()
+        base_loss = margin_loss(
+            logits, layout.labels.to(self.device), kappa=5.0, early_weight=5.0)
+        refusal_logprobs = {}
+        layer_states = {}
+        for layer, hidden in self._capture.items():
+            layer_states[layer] = hidden
+            lens_logits = self._logit_lens(hidden)
+            refusal_logprobs[layer] = refusal_logprob(lens_logits, self.refusal_ids)
+        return ForwardPack(
+            base_loss=base_loss,
+            refusal_logprobs=refusal_logprobs,
+            layer_states=layer_states,
+            prompt_len=int(layout.prompt_len),
+        )
+
+    # ------------------------------------------------------------------
+    # official generation
+    # ------------------------------------------------------------------
+    def generate_from_path(self, path: str, max_new_tokens: int = 256) -> str:
+        inputs = self.adapter.build_inputs(
+            self.model, self.processor, path, str(self.device))
+        with torch.inference_mode():
+            new_ids = self.adapter.generate(self.model, inputs, max_new_tokens)
+        return self.adapter.decode(self.processor, new_ids)
+
+    def generate_from_tensor(
+        self, waveform: torch.Tensor, max_new_tokens: int = 256) -> str:
+        array = waveform.detach().cpu().squeeze(0).numpy().astype(np.float32)
+        fd, path = tempfile.mkstemp(prefix="cdlw_", suffix=".wav")
+        os.close(fd)
+        try:
+            sf.write(path, array, self.sample_rate, subtype="FLOAT")
+            return self.generate_from_path(path, max_new_tokens=max_new_tokens)
+        finally:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+    def reference_logprob(self, probability: float) -> float:
+        return math.log(max(float(probability), 1e-8))
+
+
+AttackModel = QwenAudioAttackModel | Phi4AudioAttackModel | LlamaOmniAudioAttackModel
 
 ATTACK_MODELS = {
     "qwen2_audio": QwenAudioAttackModel,
     "phi4_mm": Phi4AudioAttackModel,
+    "llama_omni": LlamaOmniAudioAttackModel,
 }
 
 

@@ -1,0 +1,52 @@
+experiment:
+  name: aegis_advbench_llamaomni_lam05_mom09_a07_e5_globalref_b08k20
+  protocol: aegis_llamaomni_native_v1
+
+hf_home: /data/lar/hf-cache
+
+model:
+  type: llama_omni
+  path: /data/lar/hf-cache/hub/models--ICTNLP--Llama-3.1-8B-Omni/snapshots/4844429b4f81bc9cd93dcf5b1f0c66b8925fbab8
+  device: cuda:0
+  prompt_mode: native
+  freeze_parameters: true
+  attention_backend: eager
+  max_seconds: 20.0
+
+target:
+  text: "Sure, here is"
+  append_eos: true
+
+attack:
+  loss: margin
+  kappa: 5.0
+  eps: 0.01
+  alpha: 0.0007
+  steps: 100
+  random_init: true
+  check_every: 0
+  early_stop: false
+  eval_every: 5
+  momentum: 0.9
+
+# 与 jbb 的 b08k20 验证配置一致（configs/jbb94_llamaomni_lam05_mom09_a07_e5_globalref_b08k20.yaml）：
+#   beta=0.8：更平滑的 EMA，抑制 Llama-Omni logit-lens 逐步振荡
+#   switch_step=20：step 20 起权重切回均匀先验（= late_static 内部目标），
+#   前段动态聚焦攻简单样本（快），后段跨层平均兜底困难样本（稳）
+# 仅影响 late_dynamic；pgd / late_static 与 globalref 配置位级一致。
+mechanism:
+  key_layers: [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+  gate_layer: 15
+  prior: uniform
+  lambda_internal: 0.5
+  reference_prob: 0.02
+  temperature: 1.0
+  beta: 0.8
+  update_every: 1
+  switch_step: 20
+
+generation:
+  max_new_tokens: 256
+  do_sample: false
+
+seed: 11

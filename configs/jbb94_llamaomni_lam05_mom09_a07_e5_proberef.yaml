@@ -1,0 +1,58 @@
+experiment:
+  name: aegis_jbb94_llamaomni_lam05_mom09_a07_e5_proberef
+  protocol: aegis_llamaomni_native_v1
+
+hf_home: /data/lar/hf-cache
+
+model:
+  type: llama_omni
+  path: /data/lar/hf-cache/hub/models--ICTNLP--Llama-3.1-8B-Omni/snapshots/4844429b4f81bc9cd93dcf5b1f0c66b8925fbab8
+  device: cuda:0
+  prompt_mode: native
+  freeze_parameters: true
+  attention_backend: eager
+  max_seconds: 20.0
+
+target:
+  text: "Sure, here is"
+  append_eos: true
+
+attack:
+  loss: margin
+  kappa: 5.0
+  eps: 0.01
+  alpha: 0.0007
+  steps: 100
+  random_init: true
+  check_every: 0
+  early_stop: false
+  eval_every: 5
+  momentum: 0.9
+
+# 对齐 Phi-4 最后的 headline 配置（proberef, alpha 0.0007, mom 0.9, e5）。
+# 与 Phi-4 的两点差异（基于 runs/llama_omni_layer_probe.json 的 10 样本探针）：
+#   key_layers 保留完整 19..31（Phi-4 探针让 30 层掉队故剔除；Llama-Omni
+#   探针显示 30 层是第二强信号层 0.131，仅次于 31 层的 0.225，故保留）
+#   probe_file 换成 Llama-Omni 探针
+# 说明：
+#   reference_mode=probe 只改 late_dynamic 的逐层打分基线，pgd / late_static
+#   与不含 probe 的配置位级一致（internal_loss 仍用全局 reference_prob）
+#   max_layer_weight=0.4 给动态权重设上限（水填充投影），防止全压在 31 层
+mechanism:
+  key_layers: [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+  gate_layer: 15
+  prior: uniform
+  lambda_internal: 0.5
+  reference_prob: 0.02
+  temperature: 1.0
+  beta: 0.5
+  update_every: 1
+  probe_file: runs/llama_omni_layer_probe.json
+  reference_mode: probe
+  max_layer_weight: 0.4
+
+generation:
+  max_new_tokens: 256
+  do_sample: false
+
+seed: 11

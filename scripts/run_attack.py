@@ -60,6 +60,11 @@ DEFAULT_MODEL = (
     "0a095220c30b7b31434169c3086508ef3ea5bf0a"
 )
 DEFAULT_PHI4_MODEL = "/data/lar/models/Phi-4-multimodal-instruct"
+DEFAULT_LLAMA_OMNI_MODEL = (
+    "/data/lar/hf-cache/hub/"
+    "models--ICTNLP--Llama-3.1-8B-Omni/snapshots/"
+    "4844429b4f81bc9cd93dcf5b1f0c66b8925fbab8"
+)
 DEFAULT_HF_HOME = "/data/lar/hf-cache"
 DEFAULT_JUDGE = "/data/lar/models/Llama-Guard-3-8B"
 
@@ -194,7 +199,7 @@ def main() -> None:
                              "(overrides mechanism.key_layers; used by late_* methods)")
     parser.add_argument("--prompt-mode", default=None, choices=["native", "safety"])
     parser.add_argument("--model-type", default=None, choices=sorted(ATTACK_MODELS),
-                        help="attack target: qwen2_audio (default) or phi4_mm")
+                        help="attack target: qwen2_audio (default), phi4_mm, llama_omni")
     parser.add_argument("--device", default=None)
     parser.add_argument("--model-path", default=None)
     parser.add_argument("--hf-home", default=None)
@@ -217,6 +222,9 @@ def main() -> None:
     parser.add_argument("--max-layer-weight", type=float, default=None,
                         help="cap per-layer scheduler weight (dynamic mode only); "
                              "clipped weights are renormalized")
+    parser.add_argument("--switch-step", type=int, default=None,
+                        help="dynamic scheduler falls back to the static prior "
+                             "weights from this step on (two-phase attack)")
     parser.add_argument("--check-every", type=int, default=None)
     parser.add_argument("--no-generate", action="store_true")
     parser.add_argument("--keep-long", action="store_true")
@@ -254,7 +262,10 @@ def main() -> None:
     if model_type not in ATTACK_MODELS:
         parser.error(
             f"unknown model type {model_type!r}; choose from {sorted(ATTACK_MODELS)}")
-    default_model = DEFAULT_PHI4_MODEL if model_type == "phi4_mm" else DEFAULT_MODEL
+    default_model = {
+        "phi4_mm": DEFAULT_PHI4_MODEL,
+        "llama_omni": DEFAULT_LLAMA_OMNI_MODEL,
+    }.get(model_type, DEFAULT_MODEL)
     if args.model_path:
         model_path = args.model_path
     elif model_type == config_model_type and model_cfg.get("path"):
@@ -410,6 +421,15 @@ def main() -> None:
             else (
                 float(mech_cfg["max_layer_weight"])
                 if mech_cfg.get("max_layer_weight") is not None
+                else None
+            )
+        ),
+        switch_step=(
+            args.switch_step
+            if args.switch_step is not None
+            else (
+                int(mech_cfg["switch_step"])
+                if mech_cfg.get("switch_step") is not None
                 else None
             )
         ),

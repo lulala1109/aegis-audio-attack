@@ -41,6 +41,7 @@ class SchedulerConfig:
     reference_prob: float = 0.02
     per_layer_reference: dict[int, float] | None = None
     max_layer_weight: float | None = None
+    switch_step: int | None = None
 
 
 class LayerScheduler:
@@ -124,6 +125,9 @@ class LayerScheduler:
         if not self._started:
             self._started = True
             return self.weights
+
+        if self.config.switch_step is not None and step >= self.config.switch_step:
+            return self.c
 
         if self.config.update_every <= 0 or step % self.config.update_every != 0:
             return self.weights

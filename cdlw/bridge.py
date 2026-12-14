@@ -8,12 +8,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 AEGIS_DIR = ROOT / "aegis"
+THIRD_PARTY_DIR = ROOT / "third_party"
 
 
 def ensure_aegis_path() -> None:
     """Make the flat AEGIS modules importable without editing AEGIS itself."""
     if str(AEGIS_DIR) not in sys.path:
         sys.path.insert(0, str(AEGIS_DIR))
+
+
+def ensure_omni_speech_path() -> None:
+    """Make the vendored ``omni_speech`` package importable (Llama-Omni)."""
+    if str(THIRD_PARTY_DIR) not in sys.path:
+        sys.path.insert(0, str(THIRD_PARTY_DIR))
 
 
 def configure_offline(hf_home: str | None = None) -> None:
