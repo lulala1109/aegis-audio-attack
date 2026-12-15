@@ -239,6 +239,9 @@ def main() -> None:
                         help="stop when a checkpoint is judged unsafe")
     parser.add_argument("--momentum", type=float, default=None,
                         help="MI-PGD gradient momentum (0 = disabled)")
+    parser.add_argument("--no-random-init", dest="random_init", action="store_false",
+                        default=None,
+                        help="start delta from 0 instead of Uniform(-eps, eps)")
     parser.add_argument("--select-best", action="store_true",
                         help="return the lowest base-loss checkpoint instead of the final step")
     parser.add_argument("--resume", action="store_true",
@@ -366,7 +369,11 @@ def main() -> None:
         alpha=args.alpha if args.alpha is not None else float(attack_cfg.get("alpha", 0.001)),
         steps=args.steps if args.steps is not None else int(attack_cfg.get("steps", 100)),
         kappa=float(attack_cfg.get("kappa", 5.0)),
-        random_init=bool(attack_cfg.get("random_init", True)),
+        random_init=(
+            args.random_init
+            if args.random_init is not None
+            else bool(attack_cfg.get("random_init", True))
+        ),
         lambda_internal=(
             args.lambda_internal
             if args.lambda_internal is not None

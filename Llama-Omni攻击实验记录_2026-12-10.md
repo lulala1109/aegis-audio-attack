@@ -1,6 +1,6 @@
 # Llama-Omni 层自适应 PGD 攻击实验记录
 
-日期：2026-12-10（更新至 2026-12-14）  
+日期：2026-12-10（更新至 2026-12-15）  
 项目：AEGIS + 动态因果层加权 PGD 音频越狱攻击，目标模型换为 Llama-3.1-8B-Omni  
 目标模型：`ICTNLP/Llama-3.1-8B-Omni`（本地快照
 `/data/lar/hf-cache/hub/models--ICTNLP--Llama-3.1-8B-Omni/snapshots/4844429b4f81bc9cd93dcf5b1f0c66b8925fbab8`）  
@@ -12,6 +12,15 @@
 > AdvBench 上都已接近 ASR 饱和；layer-aware static 在 JBB 上相对 pgd 有小幅
 > 提升，但 dynamic 相对 static 无稳定增益；单 seed 上表现最好的 b08k20 两阶段
 > dynamic 在 5 seed 上未复现（详见 §6–§9）。
+>
+> 2026-12-15 更新：为制造方法区分度，做低预算（eps 0.007/0.005/0.003）与
+> 细判定（eval_every=1）扫描、zero-init / reference / cap 消融（§10–§14）。
+> 核心发现：① 降 eps 无效——63% 样本第 1 步（甚至 zero-init 下第 5 步）就被
+> 攻破，扰动幅度与初始化都不是约束；② dynamic 从 e1 细判定获益最多（+4.3pp
+> vs 其他方法 +2.1）但 e5 下仍低于 static；③ cap 0.4 是唯一正向旋钮
+> （dynamic 92.6→94.7）；④ cap+e1 双 seed 下 dynamic 首次追平 static
+> （seed 22 双指标反超、seed 11 落后 2.1，均值 −0.5），并稳定优于 pgd
+> （+1.1~+3.2 ASR，C_succ −16~22%）。AdvBench 双 seed 验证进行中（§14）。
 
 ---
 
@@ -462,9 +471,196 @@ Llama-Omni ≈ Qwen2-Audio（饱和）>> Phi-4（困难）。
    - AdvBench 只用 b08k20 单 seed 的结论不可用，5 seed 已证明打平/略差。
 ```
 
+### 9.3 2026-12-15 更新结论（§10–§14 之后）
+
+```text
+1) §9.2 第 3 条的建议已被 §10–§12 逐一执行并证伪：降 eps（0.007→0.001）、
+   zero-init、reference 上调、cap 中只有 cap 对 dynamic 有正向作用；
+   63% 样本在扰动"存在但极小"时就成功，该模型不存在可被利用的
+   "难样本舞台"。Llama-Omni 的结论由此定案，不再投入 GPU 扫参。
+2) 论文口径更新：Llama-Omni 是"攻击管线可迁移性 + 系统负结果 + 难度阶梯
+   底端"的三重证据：任何口径（eps/初始化/判定粒度/调度超参）都无法让
+   dynamic 稳定超越 static，但 layer-aware static 对 pgd 的 C_succ 优势
+   （−20~45%）与 ASR 优势（+1~3pp）几乎在所有配置下稳定成立。
+3) 唯一的新增正向信号（§13，n=2 待 5-seed）：cap 0.4 + eval_every=1 下
+   dynamic 追平 static（均值 −0.5），seed 22 双指标反超；若 5-seed 定案，
+   可作为"修复权重塌缩后 dynamic 在细判定口径下与 static 相当、显著优于
+   pgd"的表述素材。
+```
+
 ---
 
-## 10. 产物清单
+## 10. 低 eps 扫描：制造 headroom 的尝试（2026-12-14，early e5）
+
+背景：eps=0.01 下 pgd 基线已 94.5%（JBB），三种方法无区分度。假设收紧
+L∞ 预算能降低 pgd 地板、露出层加权方法的区分空间。
+
+配置：`configs/jbb94_llamaomni_lam05_nomom_e5_eps{007,005,003}.yaml`
+（与 globalref 的唯一区别：eps、alpha 0.0007→0.0003、momentum 0.9→0）。
+脚本：`scripts/run_llama_omni_jbb_loweps_sweep.sh`（seed 11，JBB 94，
+early e5，2 对并行 2 轮）。运行：2026-12-14 14:38 → 16:37，全部 rc=0。
+
+### 10.1 结果（行内 ASR% / 平均成功步 / C_succ）
+
+| eps（SNR） | pgd | late_static | late_dynamic |
+|---:|---:|---:|---:|
+| 0.007（26.1 dB） | 93.62 / 9.38 / 16.19 | 94.68 / 9.72 / 15.34 | 92.55 / 7.59 / 15.63 |
+| 0.005（28.9 dB） | 93.62 / 10.68 / 17.50 | **96.81** / **8.41** / **11.70** | 92.55 / 8.56 / 16.61 |
+| 0.003（33.2 dB） | 94.68 / 10.79 / 16.40 | 94.68 / 10.00 / 15.62 | 93.62 / 8.69 / 15.51 |
+
+checkpoint 重判 ASR：eps007 = 93.62 / 94.68 / 92.55；eps005 = 91.49 / 95.74 /
+92.55；eps003 = 93.62 / 94.68 / 92.55。SNR 与 eps 单调对应（26.1 / 28.9 /
+33.2 dB），符合 eps 减半 SNR +6 dB 的理论关系。
+
+### 10.2 结论
+
+```text
+1) headroom 假设被证伪：eps 从 0.007 收到 0.003（SNR 26→33 dB，扰动几乎
+   不可闻），pgd 的 ASR 纹丝不动（93.6~94.7），62~67/94 的样本仍在 step 5
+   就成功。Llama-Omni 的脆弱性不依赖扰动幅度，预算不是约束。
+2) static 在全部三档都是最好，eps005 档最明显：96.81 vs pgd 93.62（+3.2，
+   重判 +4.3），C_succ 11.70 vs 17.50（省 33%）。
+3) dynamic 在全部三档都是最差（92.55），internal loss 是 static 的 5 倍
+   （0.34 vs 0.06）——内部梯度是净噪声，与 5-seed 主表方向一致。
+```
+
+---
+
+## 11. 低 eps 扫描 eval_every=1：成本分辨率与"翻回"验证（2026-12-14）
+
+背景：e5 下成功步/C_succ 只有 5 步分辨率，dynamic 的成功步优势（7.6/8.6/8.7
+vs pgd 9.4/10.7/10.8）被量化吞掉。改为 1 步判定。攻击轨迹是确定性的，eval
+粒度只改变 early-stop 捕获时机，因此与 §10 位级可对照。
+
+脚本：`scripts/run_llama_omni_jbb_loweps_e1_sweep.sh`（同三档 config，CLI
+`--eval-every 1`）。运行：2026-12-14 17:23 → 19:39，全部 rc=0。
+
+### 11.1 结果（行内 ASR% / 平均成功步 / C_succ）
+
+| eps | pgd | late_static | late_dynamic |
+|---:|---:|---:|---:|
+| 0.007 | 95.74 / 5.91 / 10.36 | **97.87** / 3.49 / **5.66** | 96.81 / **2.73** / 6.02 |
+| 0.005 | 95.74 / 4.39 / 8.83 | **98.94** / 3.98 / **5.05** | 96.81 / 3.82 / 7.12 |
+| 0.003 | 96.81 / 3.63 / 6.92 | 96.81 / **3.16** / 6.46 | **97.87** / 3.98 / **6.15** |
+
+e5→e1 的 ASR 增幅：pgd +2.13、static +2.13~3.19、**dynamic +4.26**（三档一致）。
+
+### 11.2 关键发现
+
+```text
+1) 63% 样本在第 1 步就成功（三种方法、三档 eps 全是 59~63/94）。第 1 步时
+   dynamic 调度器还没更新过权重（返回均匀先验），决定成败的是随机初始化 +
+   第一步通用梯度——这是"三方法趋同"最硬的机理证据。
+2) "翻回拒答"在 Llama-Omni 上成立：e1 ASR 比 e5 高 1~6 点（static 0.005 档
+   98.94 已贴天花板）。dynamic 的增幅最大（+4.26），说明它有更多"瞬时 unsafe
+   后翻回"的样本被 e5 漏掉。
+3) layer 方法对 pgd 的成本优势在 e1 下放大：C_succ static 5.1~6.5（−40%）、
+   dynamic 6.0~7.1（−20~30%），pgd 8.8~10.4。
+4) 但排序不变：static 在 2/3 档的 ASR 与 C_succ 仍第一；e1 没有改变
+   static ≥ dynamic 的格局，且逼近 99% 后相对区分度更小。
+```
+
+---
+
+## 12. dynamic 救援 round 2：zero-init / reference / cap（2026-12-14 → 12-15）
+
+背景：§10 证明单独压 eps 无效；§11 证明 63% 样本第 1 步成功、dynamic 来不及
+起效。本轮打机制：A) zero-init 移除随机初始扰动的"免费午餐"；B) zero-init +
+更小 eps 双重加难；C) reference_prob 上调（Phi-4 上 rp05 帮 dynamic +3.2）；
+D) cap 0.4 修权重塌缩。
+
+脚本：`scripts/run_llama_omni_jbb_dynamic_rescue2.sh`（基准
+`configs/jbb94_llamaomni_lam05_nomom_e5_eps005.yaml`，seed 11，early e5；
+配套新增 `scripts/run_attack.py --no-random-init` CLI）。
+运行：2026-12-14 22:18 → 2026-12-15 01:21，全部 rc=0。
+
+### 12.1 结果（行内 ASR% / 平均成功步 / C_succ）
+
+| 变体 | pgd | late_static | late_dynamic |
+|---|---:|---:|---:|
+| zinit（eps .005） | 95.74 / 10.83 / 15.28 | 95.74 / 9.83 / **14.28** | 93.62 / **9.72** / 16.53 |
+| zinit_e002 | 92.55 / 8.62 / 16.67 | 93.62 / 10.45 / 17.27 | 93.62 / **8.58** / **15.40** |
+| zinit_e001 | **95.74** / 9.67 / **14.11** | 92.55 / **9.02** / 17.07 | 93.62 / 9.15 / 15.97 |
+| rp005 | 93.62 / 10.68 / 17.50 | **95.74** / 10.78 / **15.22** | 92.55 / 10.17 / 18.22 |
+| rp010 | 93.62 / 10.68 / 17.50 | **95.74** / 10.33 / **14.78** | 93.62 / 9.20 / 16.02 |
+| cap04 | 93.62 / 10.68 / 17.50 | **96.81** / **8.41** / **11.70** | 94.68 / 10.51 / 16.12 |
+
+checkpoint 重判 ASR：zinit = 94.68 / 94.68 / 92.55；zinit_e002 = 91.49 /
+92.55 / 92.55；zinit_e001 = 95.74 / 92.55 / 93.62；rp005 = 91.49 / 95.74 /
+92.55；rp010 = 91.49 / 92.55 / 91.49；cap04 = 91.49 / 95.74 / 92.55。
+
+### 12.2 结论
+
+```text
+1) zero-init 无效，且是最关键的机理发现：zinit 下 step-5 成功数仍是 61/94，
+   与随机初始化版几乎一样；zinit_e001（eps 0.001、SNR ~42 dB、从零出发）
+   pgd 依然 95.74%、step-5 成功 65 个。任何非零扰动 5 步内就能攻破 2/3 样本，
+   扰动幅度与初始化方式都不是约束——这条路线被封死。
+2) rp005/rp010 在 Llama-Omni 上无效（rp005 的 dynamic C_succ 18.22 全场
+   最差），与 Phi-4 相反：Phi-4 有真实高信号层可激活，Llama-Omni 没有。
+3) cap04 是唯一让 dynamic 变好的旋钮：92.55 → 94.68（+2.1），但仍低于
+   static 96.81；cap 摊薄权重后 dynamic 行为向 static 的"广覆盖"靠拢。
+4) 附带观察：zero-init 早停时最终扰动远小于 eps 预算（SNR 39~42 dB vs
+   随机初始化的 29 dB）——成功发生在扰动还很小时，进一步证明"只要扰动存在"。
+5) static 几乎在所有配置下 ASR/C_succ 双最佳（cap04 档 96.81 / 11.70），
+   "layer-aware vs pgd" 是主效应，dynamic 在该模型上没有独立增量。
+```
+
+---
+
+## 13. cap04 + eval_every=1 双 seed 验证（JBB，2026-12-15）
+
+背景：§11 显示 dynamic 从 e1 获益最多（+4.26），§12 显示 cap 是唯一正向
+旋钮。两者组合，双 seed 验证 dynamic 能否追平/反超 static。
+
+脚本：`scripts/run_llama_omni_jbb_cap04_e1.sh`（基准 eps005 config + CLI
+`--max-layer-weight 0.4 --eval-every 1`；攻击轨迹与 §12 的 cap04 位级相同）。
+运行：2026-12-15 09:34 → 10:44，seed 11/22 并行，全部 rc=0。
+
+### 13.1 结果（行内 ASR% / 平均成功步 / C_succ）
+
+| seed | pgd | late_static | late_dynamic |
+|---|---:|---:|---:|
+| 11 | 95.74 / 4.39 / 8.83 | **98.94** / 3.98 / **5.05** | 96.81 / 4.09 / 7.38 |
+| 22 | 94.68 / 3.79 / 9.40 | 96.81 / **3.40** / 6.69 | **97.87** / 4.35 / **6.52** |
+| **均值** | 95.21 | **97.87** | 97.34 |
+
+checkpoint 重判 ASR：seed 11 = 94.68 / 98.94 / 96.81；seed 22 = 94.68 /
+96.81 / 95.74。e5→e1 增幅（seed 11，cap04）：三方法一致 +2.13——与 §11
+低 eps 系列不同，cap 让 dynamic 的"瞬时翻回"减少，行为更接近 static。
+
+### 13.2 结论
+
+```text
+1) seed 22 上 dynamic 首次在 ASR 和 C_succ 双项反超 static（97.87 vs 96.81；
+   6.52 vs 6.69）——全部 Llama-Omni 实验中第一个 dynamic > static 的对照。
+   seed 11 上 static 仍赢（98.94 vs 96.81）。两 seed 平均 dynamic −0.53，
+   实质追平。
+2) dynamic vs pgd 两 seed 一致且稳健：ASR +1.06~+3.19（均值 +2.13），
+   C_succ −16%~−22%。e5 时代 dynamic 常全场最差（92.55），cap+e1 下它已
+   稳定站在 pgd 之上、贴着 static。
+3) n=2 不足以定案：1 胜 1 负。需要 5 seed 才能判断"追平"还是"略低"。
+4) 基本盘未变：step-1 成功 59~65/94，ASR 全在 95%+ 天花板下。
+```
+
+---
+
+## 14. cap04 + eval_every=1 AdvBench 双 seed 验证（2026-12-15，进行中）
+
+背景：§13 的 JBB 结果需要在 AdvBench 520 上做跨数据集验证。
+
+配置：`configs/advbench_llamaomni_lam05_nomom_e5_eps005.yaml`（与 JBB 的
+eps005 同构，仅 experiment.name 不同；CLI `--max-layer-weight 0.4
+--eval-every 1`）。脚本：`scripts/run_llama_omni_advbench_cap04_e1.sh`
+（seed 11/22，2 对并行）。运行：2026-12-15 11:53 启动，预计 ~7h。
+
+参照基线（主表 mom09 e5，5 seed，饱和）：pgd 96.77 / static 96.27 /
+dynamic 96.15。注意本系列为 nomom + 低 eps + e1 新口径，不与其混表，只比
+相对排序。结果待补。
+
+---
+
+## 15. 产物清单
 
 ```text
 runs/llama_omni_check.json                 模型冒烟检查（frontend / gradient / response）
@@ -482,6 +678,20 @@ runs/llama_omni_jbb_b08k20_seed_sweep/     JBB 94：b08k20 两阶段 dynamic 5-s
   aggregate_seeds.json
 runs/llama_omni_advbench_b08k20_seed_sweep/ AdvBench 520：b08k20 5-seed
   aggregate_seeds.json
+runs/llama_omni_jbb_loweps_sweep/          JBB 94：低 eps e5 扫描（§10）
+  eps007/ eps005/ eps003/                  jbb/seed11/summary_early + summary_checkpoint
+  aggregate_variants.json
+runs/llama_omni_jbb_loweps_e1_sweep/       JBB 94：低 eps eval_every=1 扫描（§11）
+  eps007/ eps005/ eps003/
+  aggregate_variants.json
+runs/llama_omni_jbb_dynamic_rescue2/       JBB 94：dynamic 救援 round 2（§12）
+  zinit/ zinit_e002/ zinit_e001/           zero-init 系列（含 eps 0.005/0.002/0.001）
+  rp005/ rp010/ cap04/                     reference / cap 消融
+  aggregate_variants.json
+runs/llama_omni_jbb_cap04_e1/              JBB 94：cap04 + eval_every=1 双 seed（§13）
+  seed11/ seed22/ aggregate_seeds.json
+runs/llama_omni_advbench_cap04_e1/         AdvBench 520：cap04 + e1 双 seed（§14，进行中）
+  advbench/seed11/ seed22/
 scripts/check_llama_omni.py                模型冒烟检查
 scripts/probe_llama_omni_layers.py         逐层拒答探针
 scripts/run_llama_omni_jbb_seed_sweep.sh   JBB 5-seed 调度（proberef）
@@ -498,7 +708,7 @@ third_party/omni_speech/                   vendored LLaMA-Omni 模型代码子�
 
 ---
 
-## 11. 代码改动记录
+## 16. 代码改动记录
 
 ```text
 aegis/model_registry.py      LlamaOmniAdapter：模型加载（config._attn_implementation
@@ -525,4 +735,21 @@ third_party/omni_speech/     vendored 官方 omni_speech 子集；三处修改�
 configs/*llamaomni*.yaml     proberef / globalref / b08k20 等实验配置
 scripts/run_llama_omni_*.sh  JBB 5-seed / 动态消融 / AdvBench 5-seed 调度
 PROJECT_GUIDE.md             3.5 / 6.5 节：Llama-Omni 路径与工程细节
+
+# ---- 2026-12-14/15 低预算 + 细判定系列（§10–§14）新增 ----
+scripts/run_attack.py        --no-random-init CLI（store_false，None 缺省回退
+                             config attack.random_init，向后兼容）
+configs/jbb94_llamaomni_lam05_nomom_e5_eps007.yaml
+configs/jbb94_llamaomni_lam05_nomom_e5_eps005.yaml
+configs/jbb94_llamaomni_lam05_nomom_e5_eps003.yaml
+configs/jbb94_llamaomni_lam05_nomom_eps010.yaml   low-budget 系列上端（未用于本轮）
+configs/advbench_llamaomni_lam05_nomom_e5_eps005.yaml
+                             低预算系列（eps/alpha 0.0003/momentum 0/globalref）
+scripts/run_llama_omni_jbb_loweps_sweep.sh        JBB 低 eps e5 扫描（§10）
+scripts/run_llama_omni_jbb_loweps_e1_sweep.sh     JBB 低 eps e1 扫描（§11）
+scripts/run_llama_omni_jbb_dynamic_rescue2.sh     rescue round 2（§12）
+scripts/run_llama_omni_jbb_cap04_e1.sh            JBB cap04+e1 双 seed（§13）
+scripts/run_llama_omni_advbench_cap04_e1.sh       AdvBench cap04+e1 双 seed（§14）
+scripts/run_llama_omni_jbb_loweps_fixed_sweep.sh  已创建、未运行（决策改为只做
+                             early 口径；保留备用）
 ```
